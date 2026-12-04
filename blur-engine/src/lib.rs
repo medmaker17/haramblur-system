@@ -159,7 +159,7 @@ mod tests {
             &[],
             8,
         );
-        assert_eq!(crops.len(), 4);
+        assert_eq!(crops.len(), 6);
         for c in &crops {
             assert!((c.width * c.height) < (1280 * 720 * 3 / 4));
         }

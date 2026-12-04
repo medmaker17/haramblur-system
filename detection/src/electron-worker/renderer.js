@@ -111,7 +111,7 @@ class HaramBlurRendererEngine {
       backend: targetBackend,
       wasmPath: 'haramblur-model://wasm/',
       cacheModels: false,
-      cacheSensitivity: 0.9,
+      cacheSensitivity: 0,
       warmup: 'none',
       async: true,
       filter: { enabled: false },

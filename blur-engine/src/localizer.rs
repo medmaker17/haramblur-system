@@ -97,15 +97,14 @@ pub fn generate_candidate_crops(
         }
 
         if (cw as f32 * ch as f32) > frame_area * 0.40 {
-            let parent = CandidateCrop {
-                id: format!("win-{idx}"),
-                x: clamped.x.floor() as u32,
-                y: clamped.y.floor() as u32,
-                width: cw,
-                height: ch,
-                depth: 0,
-            };
-            crops.extend(subdivide_crop_2x2(&parent, infer_w, infer_h));
+            // Subdivide large/maximized windows (e.g. browsers) into 3x2 overlapping tiles
+            // so small thumbnails remain large enough for BlazeFace & NSFWJS.
+            crops.extend(overlapping_grid_crops(cw, ch, 3, 2, 0.15).into_iter().map(|mut c| {
+                c.id = format!("win-{idx}-{}", c.id);
+                c.x += clamped.x.floor() as u32;
+                c.y += clamped.y.floor() as u32;
+                c
+            }));
         } else {
             crops.push(CandidateCrop {
                 id: format!("win-{idx}"),
