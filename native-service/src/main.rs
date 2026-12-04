@@ -614,9 +614,11 @@ async fn main() {
 
                     let det_cfg = to_detection_config(&settings_snapshot);
                     if let Some(client) = ai_client.as_mut() {
-                        if let Ok(res) =
-                            client.detect_frame(&infer_rgb, infer_w, infer_h, &ipc_crops, &det_cfg)
-                        {
+                        match client.detect_frame(&infer_rgb, infer_w, infer_h, &ipc_crops, &det_cfg) {
+                            Err(e) => {
+                                error!("AI detect_frame IPC error: {e}");
+                            }
+                            Ok(res) => {
                             let mut raw_dets = Vec::new();
                             for f in &res.faces {
                                 raw_dets.push(DetectionRegion {
@@ -769,6 +771,20 @@ async fn main() {
                             g.last_inference_ms = res.total_inference_ms;
                             g.active_detections = tracked.len();
                             g.captured_frames += 1;
+                            if g.captured_frames == 1 || g.captured_frames % 30 == 0 || !tracked.is_empty() {
+                                info!(
+                                    "Frame #{}: {}x{} infer={}x{} faces={} tracked={} infer_ms={:.1}",
+                                    g.captured_frames,
+                                    frame.width,
+                                    frame.height,
+                                    infer_w,
+                                    infer_h,
+                                    res.faces.len(),
+                                    tracked.len(),
+                                    res.total_inference_ms
+                                );
+                            }
+                        }
                         }
                     }
                 }

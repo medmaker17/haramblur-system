@@ -105,6 +105,7 @@ impl PipeWirePortalCapture {
                         fd.as_raw_fd(),
                         node_id
                     );
+                    tracing::info!("Launching GStreamer pipeline: {pipeline_desc}");
                     let element = gst::parse::launch(&pipeline_desc).map_err(|e| {
                         CaptureError::Backend(format!(
                             "Failed to build PipeWire GStreamer pipeline: {e}"
@@ -125,6 +126,8 @@ impl PipeWirePortalCapture {
                     let queue_clone = queue.clone();
                     let stop_clone = Arc::clone(&stop_flag);
                     let mon_clone = monitor_id.clone();
+                    let first_frame_logged = Arc::new(AtomicBool::new(false));
+                    let first_flag = Arc::clone(&first_frame_logged);
 
                     sink.set_callbacks(
                         gst_app::AppSinkCallbacks::builder()
@@ -143,6 +146,9 @@ impl PipeWirePortalCapture {
 
                                 let w = info.width();
                                 let h = info.height();
+                                if !first_flag.swap(true, Ordering::Relaxed) {
+                                    tracing::info!("PipeWire first frame received: {w}x{h} on {mon_clone}");
+                                }
                                 let stride = info.stride()[0] as usize;
                                 let row_bytes = (w as usize) * 3;
                                 let mut rgb_bytes = Vec::with_capacity((h as usize) * row_bytes);
@@ -174,6 +180,28 @@ impl PipeWirePortalCapture {
                     pipeline.set_state(gst::State::Playing).map_err(|e| {
                         CaptureError::Backend(format!("Failed to start PipeWire pipeline: {e}"))
                     })?;
+                    if let Some(bus) = pipeline.bus() {
+                        std::thread::spawn(move || {
+                            for msg in bus.iter_timed(gst::ClockTime::NONE) {
+                                match msg.view() {
+                                    gst::MessageView::Error(err) => {
+                                        tracing::error!(
+                                            "GStreamer PipeWire error from {:?}: {} ({:?})",
+                                            err.src().map(|s| s.path_string()),
+                                            err.error(),
+                                            err.debug()
+                                        );
+                                        break;
+                                    }
+                                    gst::MessageView::Eos(_) => {
+                                        tracing::warn!("GStreamer PipeWire stream reached EOS");
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
                     pipelines.push(pipeline);
                 }
 

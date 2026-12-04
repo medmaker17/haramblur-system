@@ -370,9 +370,14 @@ impl WaylandLayerOverlay {
                 }
                 if dirty {
                     app.redraw_all();
+                    let _ = event_queue.roundtrip(&mut app);
+                } else {
+                    let _ = event_queue.flush();
+                    if let Some(guard) = event_queue.prepare_read() {
+                        let _ = guard.read();
+                    }
+                    let _ = event_queue.dispatch_pending(&mut app);
                 }
-                let _ = event_queue.flush();
-                let _ = event_queue.dispatch_pending(&mut app);
                 thread::sleep(Duration::from_millis(8));
             }
         });
