@@ -5,12 +5,76 @@ const { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, session } = requir
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const RUNTIME_DIR =
-  process.env.HARAMBLUR_RUNTIME_DIR ||
-  path.join(process.env.XDG_RUNTIME_DIR || '/tmp', 'haramblur');
+const UI_FILE = path.join(__dirname, '..', 'dist', 'index.html');
+const UI_FILE_URL = pathToFileURL(UI_FILE).href;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const ALLOWED_RPC_METHODS = new Set([
+  'get_status',
+  'start_protection',
+  'stop_protection',
+  'set_peek',
+  'get_settings',
+  'update_settings',
+  'list_monitors',
+  'list_windows',
+]);
+
+function resolveDevUi() {
+  const raw = process.env.HARAMBLUR_UI_DEV_URL;
+  if (!raw) return null;
+  const url = new URL(raw);
+  if (
+    !['http:', 'https:'].includes(url.protocol) ||
+    !LOOPBACK_HOSTS.has(url.hostname.toLowerCase()) ||
+    url.username ||
+    url.password
+  ) {
+    throw new Error('HARAMBLUR_UI_DEV_URL must point to a local HTTP(S) development server.');
+  }
+  return { href: url.href, origin: url.origin };
+}
+
+const DEV_UI = resolveDevUi();
+
+function requestOrigin(raw) {
+  const url = new URL(raw);
+  if (url.protocol === 'ws:') url.protocol = 'http:';
+  if (url.protocol === 'wss:') url.protocol = 'https:';
+  return url.origin;
+}
+
+function isDevServerRequest(raw) {
+  if (!DEV_UI) return false;
+  try {
+    const url = new URL(raw);
+    return LOOPBACK_HOSTS.has(url.hostname.toLowerCase()) && requestOrigin(raw) === DEV_UI.origin;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedUiUrl(raw) {
+  if (DEV_UI) return isDevServerRequest(raw);
+  return raw.split(/[?#]/, 1)[0] === UI_FILE_URL;
+}
+
+function resolveRuntimeDir() {
+  if (process.env.HARAMBLUR_RUNTIME_DIR) {
+    return path.resolve(process.env.HARAMBLUR_RUNTIME_DIR);
+  }
+  if (process.env.XDG_RUNTIME_DIR) {
+    return path.join(process.env.XDG_RUNTIME_DIR, 'haramblur');
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : process.pid;
+  return fs.mkdtempSync(path.join(os.tmpdir(), `haramblur-${uid}-`));
+}
+
+const RUNTIME_DIR = resolveRuntimeDir();
 const CONTROL_SOCKET = path.join(RUNTIME_DIR, 'control.sock');
 
 let mainWindow = null;
@@ -65,6 +129,18 @@ function sendControlRpc(request) {
 }
 
 async function ensureDaemonRunning() {
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true, mode: 0o700 });
+  const runtimeStat = fs.lstatSync(RUNTIME_DIR);
+  if (runtimeStat.isSymbolicLink()) {
+    throw new Error(`Runtime directory must not be a symbolic link: ${RUNTIME_DIR}`);
+  }
+  if (typeof process.getuid === 'function' && runtimeStat.uid !== process.getuid()) {
+    throw new Error(`Runtime directory is owned by another user: ${RUNTIME_DIR}`);
+  }
+  if (process.platform !== 'win32') {
+    fs.chmodSync(RUNTIME_DIR, 0o700);
+  }
+
   if (fs.existsSync(CONTROL_SOCKET)) {
     try {
       await sendControlRpc({ method: 'get_status' });
@@ -76,7 +152,6 @@ async function ensureDaemonRunning() {
   const bin = findDaemonBinary();
   if (!bin) return;
 
-  fs.mkdirSync(RUNTIME_DIR, { recursive: true, mode: 0o700 });
   const logFd = fs.openSync(path.join(RUNTIME_DIR, 'daemon.log'), 'a');
 
   daemonProcess = spawn(bin, [], {
@@ -162,11 +237,15 @@ function createWindow() {
     },
   });
 
-  const devUrl = process.env.HARAMBLUR_UI_DEV_URL;
-  if (devUrl) {
-    mainWindow.loadURL(devUrl);
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isTrustedUiUrl(targetUrl)) event.preventDefault();
+  });
+
+  if (DEV_UI) {
+    mainWindow.loadURL(DEV_UI.href);
   } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+    mainWindow.loadFile(UI_FILE);
   }
 
   mainWindow.on('close', (e) => {
@@ -181,8 +260,7 @@ app.whenReady().then(async () => {
   // Block external network requests in offline mode
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
     const url = details.url || '';
-    const isDevLocal =
-      process.env.HARAMBLUR_UI_DEV_URL && url.startsWith(process.env.HARAMBLUR_UI_DEV_URL);
+    const isDevLocal = isDevServerRequest(url);
     if (
       !isDevLocal &&
       (url.startsWith('http://') ||
@@ -198,7 +276,13 @@ app.whenReady().then(async () => {
 
   await ensureDaemonRunning();
 
-  ipcMain.handle('daemon:rpc', async (_event, req) => {
+  ipcMain.handle('daemon:rpc', async (event, req) => {
+    if (event.sender !== mainWindow?.webContents || !isTrustedUiUrl(event.senderFrame?.url || '')) {
+      throw new Error('Daemon RPC is available only to the HaramBlur UI.');
+    }
+    if (!req || typeof req !== 'object' || Array.isArray(req) || !ALLOWED_RPC_METHODS.has(req.method)) {
+      throw new Error('Unsupported daemon RPC method.');
+    }
     return sendControlRpc(req);
   });
 
