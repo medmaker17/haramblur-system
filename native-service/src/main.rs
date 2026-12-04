@@ -506,7 +506,12 @@ async fn main() {
                 };
                 match cap.start() {
                     Ok(()) => {
-                        shared.lock().unwrap().capturing = cap.state() == CaptureState::Running;
+                        let new_token = cap.restore_token().map(|s| s.to_string());
+                        let mut g = shared.lock().unwrap();
+                        g.capturing = cap.state() == CaptureState::Running;
+                        if let Some(tok) = new_token.as_deref() {
+                            let _ = g.store.set_restore_token(Some(tok));
+                        }
                         capture_backend = Some(cap);
                     }
                     Err(e) => {

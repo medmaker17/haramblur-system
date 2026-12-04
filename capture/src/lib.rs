@@ -36,6 +36,9 @@ pub trait ScreenCapture: Send {
     fn state(&self) -> CaptureState;
     fn start(&mut self) -> Result<(), CaptureError>;
     fn stop(&mut self) -> Result<(), CaptureError>;
+    fn restore_token(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[cfg(test)]

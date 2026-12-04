@@ -32,6 +32,7 @@ export function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [windows, setWindows] = useState<WindowGeometry[]>([]);
   const [newExcluded, setNewExcluded] = useState('');
+  const [dismissNotice, setDismissNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const lang: Language = settings?.language ?? 'en';
@@ -254,9 +255,22 @@ export function App() {
                 </div>
               </div>
 
-              {status.compositor.warning && (
-                <div className="card" style={{ background: 'var(--warn-bg)', color: 'var(--warn-text)' }}>
-                  {status.compositor.warning}
+              {status.compositor.warning && !dismissNotice && (
+                <div
+                  className="card"
+                  style={{
+                    background: 'var(--surface-alt)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                    fontSize: 13,
+                  }}
+                >
+                  <span>{status.compositor.warning}</span>
+                  <button className="btn" onClick={() => setDismissNotice(true)}>
+                    OK
+                  </button>
                 </div>
               )}
             </>

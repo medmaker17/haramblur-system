@@ -13,13 +13,12 @@ pub fn render_patches_to_argb_buffer(
     prev_rects: &[OverlayRect],
     peek_active: bool,
 ) -> Vec<OverlayRect> {
-    let mut dirty = Vec::with_capacity(prev_rects.len() + patches.len());
+    // Always start from a clean transparent ARGB8888 canvas so double-buffered
+    // wl_shm slots from earlier frames can never retain stale blur pixels.
+    buf.fill(0);
 
-    // Clear previous blur rects to transparent 0x00000000
-    for r in prev_rects {
-        clear_rect_argb(buf, canvas_w, canvas_h, *r);
-        dirty.push(*r);
-    }
+    let mut dirty = Vec::with_capacity(prev_rects.len() + patches.len());
+    dirty.extend_from_slice(prev_rects);
 
     if peek_active {
         return dirty;
