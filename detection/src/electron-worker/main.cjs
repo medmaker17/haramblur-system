@@ -9,7 +9,9 @@ const { pathToFileURL } = require('node:url');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const MODEL_MANAGER_ROOT = process.env.HARAMBLUR_MODELS_ROOT || path.join(REPO_ROOT, 'model-manager');
-const SOCKET_PATH = process.env.HARAMBLUR_IPC_SOCKET || '/tmp/haramblur-detection.sock';
+const SOCKET_PATH = process.env.HARAMBLUR_IPC_SOCKET
+  ? path.resolve(process.env.HARAMBLUR_IPC_SOCKET)
+  : null;
 const REQUESTED_BACKEND = process.env.HARAMBLUR_BACKEND || 'auto';
 
 const WASM_DIST_DIR = (() => {
@@ -108,11 +110,20 @@ function dispatchToRenderer(header, payload) {
 }
 
 function startUnixSocketServer() {
-  if (fs.existsSync(SOCKET_PATH)) {
-    fs.unlinkSync(SOCKET_PATH);
-  }
+  if (!SOCKET_PATH) throw new Error('HARAMBLUR_IPC_SOCKET is required.');
   const socketDir = path.dirname(SOCKET_PATH);
   fs.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+  const dirStat = fs.lstatSync(socketDir);
+  if (dirStat.isSymbolicLink()) throw new Error('AI worker socket directory must not be a symlink.');
+  if (typeof process.getuid === 'function' && dirStat.uid !== process.getuid()) {
+    throw new Error('AI worker socket directory is owned by another user.');
+  }
+  if (process.platform !== 'win32') {
+    fs.chmodSync(socketDir, 0o700);
+  }
+  if (fs.existsSync(SOCKET_PATH)) {
+    throw new Error('AI worker socket already exists; refusing to replace it.');
+  }
 
   ipcServer = net.createServer((socket) => {
     let buf = Buffer.alloc(0);
@@ -179,6 +190,12 @@ function startUnixSocketServer() {
 }
 
 app.whenReady().then(() => {
+  if (!SOCKET_PATH) {
+    process.stderr.write('HARAMBLUR_WORKER_INIT_ERROR HARAMBLUR_IPC_SOCKET is required.\n');
+    app.exit(1);
+    return;
+  }
+
   // Strict Offline Lock: block ALL external network protocols
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
     const url = details.url || '';
@@ -211,7 +228,12 @@ app.whenReady().then(() => {
 
   ipcMain.once('worker:ready', (_event, health) => {
     workerReadyHealth = { ...health, blockedExternalRequests };
-    startUnixSocketServer();
+    try {
+      startUnixSocketServer();
+    } catch (err) {
+      process.stderr.write(`HARAMBLUR_WORKER_INIT_ERROR ${err?.stack || String(err)}\n`);
+      app.exit(1);
+    }
   });
 
   ipcMain.once('worker:init-error', (_event, message) => {
