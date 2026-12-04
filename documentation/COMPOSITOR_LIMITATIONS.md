@@ -4,7 +4,7 @@
 |---|---|---|---|---|
 | **Arch Linux + Hyprland (0.57.2+)** | PipeWire via XDG Desktop Portal (`restore_token`) | Native `zwlr_layer_shell_v1` (`Layer::Overlay`, empty `wl_region`) | `no_screen_share = true` via `hyprctl eval` + `configreloaded` re-apply | **Primary Target — Live Tested** |
 | **Other Wayland (GNOME, KDE, Sway)** | PipeWire via XDG Desktop Portal | `zwlr_layer_shell_v1` (Sway/wlroots) or unsupported (GNOME) | **No standard Wayland protocol** — recursive blur feedback may occur | **Unsupported / Experimental** |
-| **Linux X11** | `x11rb` `GetImage` | `x11rb` `override_redirect` + `XFixes` | Root `GetImage` can observe overlay | **Fallback** |
+| **Linux X11** | `x11rb` `GetImage` | Unavailable in this build | Not applicable | **Protection disabled** |
 | **Windows 10 / 11** | `Windows.Graphics.Capture` (module stubbed) | `WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST` (module stubbed) | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` | **Secondary Target (Phase 8)** |
 
 ## Important Screen-Sharing Caveat
