@@ -222,6 +222,52 @@ class HaramBlurRendererEngine {
     }
   }
 
+  extractFacesFromResult(res, offsetX, offsetY, frameWidth, frameHeight, config) {
+    const out = [];
+    if (!res?.face?.length) return out;
+    for (const f of res.face) {
+      const age = f.age ?? 0;
+      const boxScore = f.boxScore ?? f.score ?? 1;
+      if (boxScore < (config.confidenceThreshold ?? 0.25)) continue;
+      if (age <= (config.minFaceAge ?? 20)) continue;
+      if (
+        !genderPredicate(
+          f.gender,
+          f.genderScore,
+          config.blurMale,
+          config.blurFemale,
+        )
+      ) {
+        continue;
+      }
+      const [rx, ry, rw, rh] = f.box;
+      const x = Math.max(0, Math.floor(rx + offsetX));
+      const y = Math.max(0, Math.floor(ry + offsetY));
+      const width = Math.max(0, Math.min(frameWidth - x, Math.ceil(rw)));
+      const height = Math.max(0, Math.min(frameHeight - y, Math.ceil(rh)));
+      if (width === 0 || height === 0) continue;
+      const box = { x, y, width, height };
+      const paddedBox = padAndClampBox(
+        box,
+        config.faceBoxPaddingPct ?? 15,
+        frameWidth,
+        frameHeight,
+      );
+      out.push({
+        box,
+        paddedBox,
+        age,
+        gender:
+          f.gender === 'male' || f.gender === 'female'
+            ? f.gender
+            : 'unknown',
+        genderScore: f.genderScore ?? 0,
+        boxScore,
+      });
+    }
+    return out;
+  }
+
   async detectFrame(header, rgbBuffer) {
     const tf = this.human.tf;
     const totalStart = performance.now();
@@ -239,59 +285,50 @@ class HaramBlurRendererEngine {
 
       if (config.blurFemale || config.blurMale) {
         const f0 = performance.now();
-        const res = await this.human.detect(frameTensor, {
+        const detectOpts = {
           face: {
             enabled: true,
             detector: {
-              maxDetected: config.maxFaces ?? 10,
+              maxDetected: Math.max(config.maxFaces ?? 10, 15),
               minConfidence: config.confidenceThreshold ?? 0.25,
             },
           },
-        });
-        faceInferenceMs = performance.now() - f0;
+        };
 
-        if (res?.face?.length) {
-          for (const f of res.face) {
-            const age = f.age ?? 0;
-            const boxScore = f.boxScore ?? f.score ?? 1;
-            if (boxScore < (config.confidenceThreshold ?? 0.25)) continue;
-            if (age <= (config.minFaceAge ?? 20)) continue;
-            if (
-              !genderPredicate(
-                f.gender,
-                f.genderScore,
-                config.blurMale,
-                config.blurFemale,
-              )
-            ) {
-              continue;
-            }
-            const [rx, ry, rw, rh] = f.box;
-            const x = Math.max(0, Math.floor(rx));
-            const y = Math.max(0, Math.floor(ry));
-            const width = Math.max(0, Math.min(frameWidth - x, Math.ceil(rw)));
-            const height = Math.max(0, Math.min(frameHeight - y, Math.ceil(rh)));
-            if (width === 0 || height === 0) continue;
-            const box = { x, y, width, height };
-            const paddedBox = padAndClampBox(
-              box,
-              config.faceBoxPaddingPct ?? 15,
-              frameWidth,
-              frameHeight,
+        // 1. Full-frame pass for large faces / videos
+        const fullRes = await this.human.detect(frameTensor, detectOpts);
+        faces.push(
+          ...this.extractFacesFromResult(fullRes, 0, 0, frameWidth, frameHeight, config),
+        );
+
+        // 2. Tile/crop passes so smaller faces (e.g. browser thumbnails) are not squashed
+        if (crops && crops.length > 0) {
+          for (const crop of crops) {
+            if (crop.width < 64 || crop.height < 64) continue;
+            if (crop.width === frameWidth && crop.height === frameHeight) continue;
+            const cropTensor = tf.slice(
+              frameTensor,
+              [crop.y, crop.x, 0],
+              [crop.height, crop.width, 3],
             );
-            faces.push({
-              box,
-              paddedBox,
-              age,
-              gender:
-                f.gender === 'male' || f.gender === 'female'
-                  ? f.gender
-                  : 'unknown',
-              genderScore: f.genderScore ?? 0,
-              boxScore,
-            });
+            try {
+              const cropRes = await this.human.detect(cropTensor, detectOpts);
+              faces.push(
+                ...this.extractFacesFromResult(
+                  cropRes,
+                  crop.x,
+                  crop.y,
+                  frameWidth,
+                  frameHeight,
+                  config,
+                ),
+              );
+            } finally {
+              tf.dispose(cropTensor);
+            }
           }
         }
+        faceInferenceMs = performance.now() - f0;
       }
 
       const nsfwCrops = [];

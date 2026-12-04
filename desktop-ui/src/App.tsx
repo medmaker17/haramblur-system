@@ -175,9 +175,9 @@ export function App() {
         </header>
 
         <main className="content">
-          {error && (
+          {(error || status?.last_error) && (
             <div className="card" style={{ borderColor: 'var(--danger)' }}>
-              <strong>Daemon Connection:</strong> {error}
+              <strong>Daemon / Capture Notice:</strong> {error ?? status?.last_error}
             </div>
           )}
 
@@ -200,7 +200,9 @@ export function App() {
                 </div>
                 <div className="card">
                   <h3>{t.droppedFrames}</h3>
-                  <div className="metric-val">{status.dropped_frames}</div>
+                  <div className="metric-val">
+                    {status.captured_frames} / {status.dropped_frames}
+                  </div>
                 </div>
               </div>
 

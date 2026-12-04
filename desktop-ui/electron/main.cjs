@@ -76,13 +76,16 @@ async function ensureDaemonRunning() {
   const bin = findDaemonBinary();
   if (!bin) return;
 
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true, mode: 0o700 });
+  const logFd = fs.openSync(path.join(RUNTIME_DIR, 'daemon.log'), 'a');
+
   daemonProcess = spawn(bin, [], {
     env: {
       ...process.env,
       HARAMBLUR_APP_ROOT: REPO_ROOT,
       HARAMBLUR_RUNTIME_DIR: RUNTIME_DIR,
     },
-    stdio: 'ignore',
+    stdio: ['ignore', logFd, logFd],
     detached: false,
   });
 

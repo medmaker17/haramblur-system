@@ -82,7 +82,9 @@ export interface DaemonStatus {
   processing_fps: number;
   last_inference_ms: number;
   active_detections: number;
+  captured_frames: number;
   dropped_frames: number;
+  last_error: string | null;
   ai_worker: {
     backend: string;
     webglVendor: string | null;

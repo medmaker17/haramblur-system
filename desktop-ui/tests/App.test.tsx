@@ -14,7 +14,9 @@ const mockStatus: DaemonStatus = {
   processing_fps: 18.4,
   last_inference_ms: 35.6,
   active_detections: 2,
+  captured_frames: 42,
   dropped_frames: 1,
+  last_error: null,
   ai_worker: {
     backend: 'humangl',
     webglVendor: 'NVIDIA Corporation',

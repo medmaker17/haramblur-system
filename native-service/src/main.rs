@@ -165,6 +165,8 @@ struct SharedState {
     processing_fps: f32,
     last_inference_ms: f64,
     active_detections: usize,
+    captured_frames: u64,
+    last_error: Option<String>,
     compositor: CompositorStatus,
     verified_model_files: usize,
     system_metrics: platform::metrics::SystemMetrics,
@@ -274,6 +276,8 @@ async fn main() {
         processing_fps: 0.0,
         last_inference_ms: 0.0,
         active_detections: 0,
+        captured_frames: 0,
+        last_error: None,
         compositor: compositor_status,
         verified_model_files: model_report.verified_files,
         system_metrics: MetricsSampler::new().sample(),
@@ -334,7 +338,9 @@ async fn main() {
                                 processing_fps: g.processing_fps,
                                 last_inference_ms: g.last_inference_ms,
                                 active_detections: g.active_detections,
+                                captured_frames: g.captured_frames,
                                 dropped_frames: queue_conn.dropped_frames(),
+                                last_error: g.last_error.clone(),
                                 ai_worker: g.ai_health.clone(),
                                 models_verified: true,
                                 verified_model_files: g.verified_model_files,
@@ -346,6 +352,7 @@ async fn main() {
                         Ok(ControlRequest::StartProtection) => {
                             let mut g = shared_conn.lock().unwrap();
                             g.protection_active = true;
+                            g.last_error = None;
                             g.settings.status = true;
                             let _ = g.store.save(&g.settings);
                             ControlResponse::Ok
@@ -509,6 +516,7 @@ async fn main() {
                         let new_token = cap.restore_token().map(|s| s.to_string());
                         let mut g = shared.lock().unwrap();
                         g.capturing = cap.state() == CaptureState::Running;
+                        g.last_error = None;
                         if let Some(tok) = new_token.as_deref() {
                             let _ = g.store.set_restore_token(Some(tok));
                         }
@@ -516,8 +524,10 @@ async fn main() {
                     }
                     Err(e) => {
                         warn!("Screen capture start failed (will retry if re-enabled): {e}");
-                        shared.lock().unwrap().capturing = false;
-                        shared.lock().unwrap().protection_active = false;
+                        let mut g = shared.lock().unwrap();
+                        g.capturing = false;
+                        g.protection_active = false;
+                        g.last_error = Some(format!("Screen capture failed: {e}"));
                     }
                 }
             }
@@ -758,6 +768,7 @@ async fn main() {
                             g.processing_fps = 1.0 / dt;
                             g.last_inference_ms = res.total_inference_ms;
                             g.active_detections = tracked.len();
+                            g.captured_frames += 1;
                         }
                     }
                 }
