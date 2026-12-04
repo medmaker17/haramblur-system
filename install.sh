@@ -20,12 +20,22 @@ if [[ -z "${LATEST_URL}" ]]; then
   git clone --depth 1 "https://github.com/${REPO}.git" "${TMP_DIR}/src"
   cd "${TMP_DIR}/src"
   cargo build --release -p native-service
-  npm install
+  npm ci
   npm --workspace=desktop-ui run build
   rm -rf "${INSTALL_DIR:?}"/*
-  cp -r target/release/haramblur-daemon bin desktop-ui detection model-manager package.json "${INSTALL_DIR}/"
+  cp -r target/release/haramblur-daemon bin desktop-ui detection model-manager packaging package.json "${INSTALL_DIR}/"
   mkdir -p "${INSTALL_DIR}/target/release"
   mv "${INSTALL_DIR}/haramblur-daemon" "${INSTALL_DIR}/target/release/haramblur-daemon"
+
+  # The worker serves TensorFlow.js WASM binaries through its local-only protocol.
+  # Keep this runtime package in the installed tree; the rest of node_modules is build-only.
+  WASM_PACKAGE="${TMP_DIR}/src/node_modules/@tensorflow/tfjs-backend-wasm"
+  if [[ ! -d "${WASM_PACKAGE}/dist" ]]; then
+    echo "Error: TensorFlow.js WASM runtime was not installed." >&2
+    exit 1
+  fi
+  mkdir -p "${INSTALL_DIR}/node_modules/@tensorflow"
+  cp -r "${WASM_PACKAGE}" "${INSTALL_DIR}/node_modules/@tensorflow/"
 else
   TMP_TGZ="$(mktemp --suffix=.tar.gz)"
   trap 'rm -f "${TMP_TGZ}"' EXIT
