@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
 use thiserror::Error;
 
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -222,6 +223,8 @@ pub struct DetectionIpcClient {
 impl DetectionIpcClient {
     pub fn connect(socket_path: impl AsRef<Path>) -> Result<Self, IpcError> {
         let stream = UnixStream::connect(socket_path)?;
+        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(35)))?;
         Ok(Self { stream, next_id: 1 })
     }
 
