@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "relative_path": "models/nsfwjs/model.json",
+      "bytes": 131670,
+      "sha256": "1a25117f11aefde196725df22d1c6b0bf93e68b8cdbd06ed0c01e0490ff740cb",
+      "upstream_commit": "f47000e",
+      "license": "MIT (GantMan/nsfw_model)"
+    },
+    {
+      "relative_path": "models/nsfwjs/group1-shard1of5.bin",
+      "bytes": 4194304,
+      "sha256": "a34c990576ef8d92c08a4b829656f66b56883eb61e5a21486b6410e564eb7479",
+      "upstream_commit": "f47000e",
+      "license": "MIT (GantMan/nsfw_model)"
+    },
+    {
+      "relative_path": "models/nsfwjs/group1-shard2of5.bin",
+      "bytes": 4194304,
+      "sha256": "7df899de4b83772158b71f0cc568cfd57f2f0732eaa0be6206a9abcc9d50630a",
+      "upstream_commit": "f47000e",
+      "license": "MIT (GantMan/nsfw_model)"
+    },
+    {
+      "relative_path": "models/nsfwjs/group1-shard3of5.bin",
+      "bytes": 4194304,
+      "sha256": "a8a4b82d0c4b17e40d8ae55de5e6c879c81d1b2470b0ef48d93b1464a1f6ff93",
+      "upstream_commit": "f47000e",
+      "license": "MIT (GantMan/nsfw_model)"
+    },
+    {
+      "relative_path": "models/nsfwjs/group1-shard4of5.bin",
+      "bytes": 4194304,
+      "sha256": "a9a2431bc72d3a6642e3543f7cb04d472183252571365bebc41f8d8c93935631",
+      "upstream_commit": "f47000e",
+      "license": "MIT (GantMan/nsfw_model)"
+    },
+    {
+      "relative_path": "models/nsfwjs/group1-shard5of5.bin",
+      "bytes": 425884,
+      "sha256": "da1b1510b688e61b34d1a47a8ce9bf6ac50905053136a6e053b74b7ad7901d8b",
+      "upstream_commit": "f47000e",
+      "license": "MIT (GantMan/nsfw_model)"
+    },
+    {
+      "relative_path": "models/human/blazeface.json",
+      "bytes": 79038,
+      "sha256": "cd7bbfc078270572beb39f9e5ae67aadbd50b5e67cff37e6d4f6b3ea39312e5f",
+      "upstream_commit": "9f50939~1",
+      "license": "Apache-2.0 / MIT (MediaPipe / vladmandic)"
+    },
+    {
+      "relative_path": "models/human/blazeface.bin",
+      "bytes": 538928,
+      "sha256": "dc9a97fdc50bc43216554bdd69aa3e7b9361a519ee7bdd996a2f69a98a6f9b72",
+      "upstream_commit": "9f50939~1",
+      "license": "Apache-2.0 / MIT (MediaPipe / vladmandic)"
+    },
+    {
+      "relative_path": "models/human/faceres.json",
+      "bytes": 71432,
+      "sha256": "5b83d49c0385d2e68a05122441b94226313677cae9fcc40b9587ad50079eb4df",
+      "upstream_commit": "9f50939~1",
+      "license": "Apache-2.0 / MIT (HSE-asavchenko / vladmandic)"
+    },
+    {
+      "relative_path": "models/human/faceres.bin",
+      "bytes": 6978814,
+      "sha256": "2c7d2d62b76c97528b736527aa09d310ea71743c9e3e79fb6c62d4b2d73af79b",
+      "upstream_commit": "9f50939~1",
+      "license": "Apache-2.0 / MIT (HSE-asavchenko / vladmandic)"
+    },
+    {
+      "relative_path": "vendor/human.js",
+      "bytes": 1582522,
+      "sha256": "9a713ffeca011e9cf2f6c8afe08b055bb512ef4542ab894e1bc0eb678982b0ea",
+      "upstream_commit": "f47000e",
+      "license": "MIT (@vladmandic/human v3.2.2) + Apache-2.0 (@tensorflow/tfjs v4.17.0)"
+    }
+  ]
+}

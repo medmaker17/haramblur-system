@@ -1,0 +1,12 @@
+# HaramBlur System — Attribution & Third-Party Notices
+
+This project is a derivative work of HaramBlur (https://github.com/alganzory/HaramBlur),
+created by Mohamed Alganzory (md.alganzory@gmail.com) and licensed under the
+GNU Affero General Public License v3.0 (AGPL-3.0). See LICENSE for the full text.
+
+## Third-Party Runtimes & Pretrained Models
+- @vladmandic/human v3.2.2 (MIT License)
+- @tensorflow/tfjs v4.17.0 (Apache-2.0 License)
+- nsfw_model MobileNetV2 weights (GantMan/nsfw_model, MIT License)
+- MediaPipe BlazeFace (Apache-2.0 License; TFJS conversion by vladmandic, MIT License)
+- HSE_FaceRec_tf faceres (HSE-asavchenko, Apache-2.0 License; TFJS conversion by vladmandic, MIT License)

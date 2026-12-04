@@ -1,0 +1,20 @@
+[package]
+name = "platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sysinfo = "0.33"
+thiserror.workspace = true
+tokio = { version = "1", features = ["sync", "time", "rt", "net", "io-util", "macros"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.10", default-features = false, features = ["tokio"] }
+futures-util = "0.3"
+
+[dev-dependencies]
+tempfile.workspace = true

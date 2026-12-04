@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=HaramBlur System
+Comment=System-wide offline visual content protection
+Exec=haramblur-system
+Icon=haramblur-system
+Terminal=false
+Categories=Utility;Security;
+StartupNotify=false

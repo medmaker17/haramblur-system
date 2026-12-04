@@ -1,0 +1,10 @@
+[package]
+name = "blur-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fast_image_resize = "5.1"
+serde.workspace = true
+thiserror.workspace = true

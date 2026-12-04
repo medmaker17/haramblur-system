@@ -1,0 +1,827 @@
+// HaramBlur System - Native Service Daemon (`haramblur-daemon`)
+// Copyright (C) HaramBlur System Contributors (AGPL-3.0-only)
+
+use blur_engine::{
+    enforce_non_fullscreen_cap, filter_excluded_windows, generate_candidate_crops,
+    subdivide_crop_2x2, BlurMode, BlurParams, BoundingBox, DetectionRegion,
+    ImageProcessor, IouEmaTracker, LogicalCoordMapper, RegionKind, SimdImageProcessor,
+    TrackerConfig,
+};
+use capture::queue::BoundedFrameQueue;
+use capture::{CaptureState, ScreenCapture};
+use model_manager::ModelManager;
+use native_service::control::{ControlRequest, ControlResponse, DaemonStatus};
+use native_service::ipc_client::{CropRegion, DetectionConfig, DetectionIpcClient, NsfwCategoryToggles};
+use overlay::{BlurOverlay, OverlayPatch, OverlayRect};
+use platform::hotkeys::{start_global_hotkeys, HotkeyEvent};
+use platform::metrics::MetricsSampler;
+use platform::{detect_compositor, CompositorEvent, CompositorKind, CompositorStatus, MonitorInfo, WindowGeometry};
+use settings::{AppSettings, BlurStyle, InferenceBackend, ProcessingResolution, SettingsStore};
+use std::fs;
+use std::io::{BufRead, BufReader as StdBufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tracing::{error, info, warn};
+
+fn resolve_repo_or_app_root() -> PathBuf {
+    if let Ok(p) = std::env::var("HARAMBLUR_APP_ROOT") {
+        return PathBuf::from(p);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            if dir.join("model-manager").is_dir() {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+fn resolve_runtime_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("HARAMBLUR_RUNTIME_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        return PathBuf::from(xdg).join("haramblur");
+    }
+    std::env::temp_dir().join(format!("haramblur-{}", std::process::id()))
+}
+
+fn resolve_settings_db_path() -> PathBuf {
+    if let Ok(p) = std::env::var("HARAMBLUR_SETTINGS_DB") {
+        return PathBuf::from(p);
+    }
+    let cfg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(std::env::temp_dir);
+    cfg.join("haramblur").join("settings.db")
+}
+
+fn resolve_electron_bin() -> String {
+    if let Ok(bin) = std::env::var("HARAMBLUR_ELECTRON_BIN") {
+        return bin;
+    }
+    for cand in ["/usr/bin/electron43", "/usr/bin/electron42", "/usr/bin/electron"] {
+        if Path::new(cand).exists() {
+            return cand.to_string();
+        }
+    }
+    "electron".to_string()
+}
+
+fn spawn_ai_worker(
+    app_root: &Path,
+    socket_path: &Path,
+    backend: InferenceBackend,
+) -> Result<Child, String> {
+    if socket_path.exists() {
+        let _ = fs::remove_file(socket_path);
+    }
+    let worker_script = app_root.join("detection/src/electron-worker/main.cjs");
+    if !worker_script.is_file() {
+        return Err(format!("AI worker entrypoint not found: {}", worker_script.display()));
+    }
+    let backend_str = match backend {
+        InferenceBackend::Auto => "auto",
+        InferenceBackend::Webgl2 => "webgl2",
+        InferenceBackend::Wasm => "wasm",
+    };
+
+    let mut child = Command::new(resolve_electron_bin())
+        .arg(&worker_script)
+        .env("HARAMBLUR_IPC_SOCKET", socket_path)
+        .env("HARAMBLUR_BACKEND", backend_str)
+        .env("HARAMBLUR_MODELS_ROOT", app_root.join("model-manager"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn Electron AI worker: {e}"))?;
+
+    let stdout = child.stdout.take().ok_or("Missing worker stdout")?;
+    let reader = StdBufReader::new(stdout);
+    let mut ready = false;
+    for line in reader.lines().map_while(Result::ok) {
+        if line.contains("HARAMBLUR_WORKER_READY") {
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
+        let _ = child.kill();
+        return Err("Electron AI worker exited before HARAMBLUR_WORKER_READY".into());
+    }
+    Ok(child)
+}
+
+fn target_infer_dims(res: ProcessingResolution, src_w: u32, src_h: u32) -> (u32, u32) {
+    let target_h = match res {
+        ProcessingResolution::R540p => 540,
+        ProcessingResolution::R720p => 720,
+        ProcessingResolution::R1080p => 1080,
+    };
+    if src_h <= target_h || src_h == 0 || src_w == 0 {
+        return (src_w.max(1), src_h.max(1));
+    }
+    let aspect = (src_w as f32) / (src_h as f32);
+    let target_w = ((target_h as f32 * aspect).round() as u32).max(1);
+    (target_w, target_h)
+}
+
+fn to_detection_config(s: &AppSettings) -> DetectionConfig {
+    DetectionConfig {
+        strictness: s.strictness,
+        confidence_threshold: s.confidence_threshold,
+        blur_nsfw: s.blur_nsfw,
+        nsfw_categories: NsfwCategoryToggles {
+            hentai: s.nsfw_categories.hentai,
+            porn: s.nsfw_categories.porn,
+            sexy: s.nsfw_categories.sexy,
+        },
+        blur_female: s.blur_female,
+        blur_male: s.blur_male,
+        min_face_age: s.min_face_age,
+        face_box_padding_pct: s.face_box_padding_pct,
+        max_faces: s.max_faces,
+        is_video: s.blur_videos,
+    }
+}
+
+struct SharedState {
+    settings: AppSettings,
+    store: SettingsStore,
+    protection_active: bool,
+    capturing: bool,
+    peek_active: bool,
+    processing_fps: f32,
+    last_inference_ms: f64,
+    active_detections: usize,
+    compositor: CompositorStatus,
+    verified_model_files: usize,
+    system_metrics: platform::metrics::SystemMetrics,
+    ai_health: Option<native_service::ipc_client::WorkerHealthInfo>,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+
+    let app_root = resolve_repo_or_app_root();
+    let runtime_dir = resolve_runtime_dir();
+    let _ = fs::create_dir_all(&runtime_dir);
+    let db_path = resolve_settings_db_path();
+
+    info!("HaramBlur System daemon starting (root={})", app_root.display());
+
+    // 1. Offline Model Verification
+    let model_mgr = ModelManager::open(app_root.join("model-manager"))
+        .expect("Failed to open model-manager manifest");
+    let model_report = model_mgr
+        .verify_all()
+        .expect("Offline model integrity verification failed");
+    info!(
+        "Verified {} offline model assets ({} bytes)",
+        model_report.verified_files, model_report.total_bytes
+    );
+
+    // 2. Settings Store
+    let store = SettingsStore::open(&db_path).expect("Failed to open SQLite settings store");
+    let settings = store.load().expect("Failed to load settings");
+
+    // 3. Compositor Setup (Hyprland primary)
+    let compositor_kind = detect_compositor();
+    #[cfg(target_os = "linux")]
+    let compositor_status = match compositor_kind {
+        CompositorKind::Hyprland => {
+            let reg = platform::hyprland::register_overlay_layer_rules(
+                platform::hyprland::OVERLAY_NAMESPACE,
+            )
+            .is_ok();
+            platform::hyprland::query_compositor_status(reg)
+        }
+        CompositorKind::WaylandOther => CompositorStatus {
+            kind: CompositorKind::WaylandOther,
+            version: "generic".into(),
+            self_capture_exclusion_supported: false,
+            layer_rule_registered: false,
+            warning: Some("Generic Wayland compositor detected: no standard protocol excludes the overlay from PipeWire capture; recursive blur may occur.".into()),
+        },
+        CompositorKind::X11 => CompositorStatus {
+            kind: CompositorKind::X11,
+            version: "x11".into(),
+            self_capture_exclusion_supported: false,
+            layer_rule_registered: false,
+            warning: Some("X11 fallback active: root GetImage capture may observe override-redirect overlay.".into()),
+        },
+        _ => CompositorStatus {
+            kind: compositor_kind,
+            version: "unknown".into(),
+            self_capture_exclusion_supported: false,
+            layer_rule_registered: false,
+            warning: None,
+        },
+    };
+    #[cfg(not(target_os = "linux"))]
+    let compositor_status = CompositorStatus {
+        kind: compositor_kind,
+        version: "windows".into(),
+        self_capture_exclusion_supported: true,
+        layer_rule_registered: true,
+        warning: None,
+    };
+
+    // 4. Spawn Headless Chromium AI Worker (unless HARAMBLUR_NO_AI_WORKER=1 for unit/control tests)
+    let ai_socket = runtime_dir.join("ai-worker.sock");
+    let mut ai_child: Option<Child> = None;
+    let mut ai_client: Option<DetectionIpcClient> = None;
+    let mut initial_ai_health = None;
+
+    if std::env::var("HARAMBLUR_NO_AI_WORKER").ok().as_deref() != Some("1") {
+        match spawn_ai_worker(&app_root, &ai_socket, settings.inference_backend) {
+            Ok(child) => {
+                ai_child = Some(child);
+                match DetectionIpcClient::connect(&ai_socket) {
+                    Ok(mut client) => {
+                        if let Ok(h) = client.health() {
+                            info!(
+                                "AI Worker ready: backend={} renderer={:?}",
+                                h.backend, h.webgl_renderer
+                            );
+                            initial_ai_health = Some(h);
+                        }
+                        ai_client = Some(client);
+                    }
+                    Err(e) => error!("Failed to connect to AI worker socket: {e}"),
+                }
+            }
+            Err(e) => error!("AI worker failed to start: {e}"),
+        }
+    }
+
+    let shared = Arc::new(Mutex::new(SharedState {
+        protection_active: settings.status,
+        capturing: false,
+        peek_active: false,
+        processing_fps: 0.0,
+        last_inference_ms: 0.0,
+        active_detections: 0,
+        compositor: compositor_status,
+        verified_model_files: model_report.verified_files,
+        system_metrics: MetricsSampler::new().sample(),
+        ai_health: initial_ai_health,
+        settings,
+        store,
+    }));
+
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let frame_queue = BoundedFrameQueue::new(2);
+
+    // 5. Global Hotkeys (Hold-to-Peek + Pause/Resume)
+    let (init_peek, init_pause) = {
+        let g = shared.lock().unwrap();
+        (
+            g.settings.hotkey_hold_peek.clone(),
+            g.settings.hotkey_pause_resume.clone(),
+        )
+    };
+    let mut hotkey_rx = start_global_hotkeys(init_peek, init_pause);
+
+    // 6. Control JSON-RPC Unix Socket Server
+    let control_sock = runtime_dir.join("control.sock");
+    if control_sock.exists() {
+        let _ = fs::remove_file(&control_sock);
+    }
+    let listener = UnixListener::bind(&control_sock).expect("Failed to bind control.sock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&control_sock, fs::Permissions::from_mode(0o600));
+    }
+    info!("Control socket listening at {}", control_sock.display());
+
+    let shared_rpc = Arc::clone(&shared);
+    let shutdown_rpc = Arc::clone(&shutdown_flag);
+    let queue_rpc = frame_queue.clone();
+    tokio::spawn(async move {
+        while !shutdown_rpc.load(Ordering::Relaxed) {
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let shared_conn = Arc::clone(&shared_rpc);
+            let shutdown_conn = Arc::clone(&shutdown_rpc);
+            let queue_conn = queue_rpc.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut lines = BufReader::new(read_half).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let resp = match serde_json::from_str::<ControlRequest>(&line) {
+                        Ok(ControlRequest::GetStatus) => {
+                            let g = shared_conn.lock().unwrap();
+                            let monitors = query_monitors_safe(g.compositor.kind);
+                            ControlResponse::Status(DaemonStatus {
+                                protection_active: g.protection_active,
+                                capturing: g.capturing,
+                                peek_active: g.peek_active,
+                                processing_fps: g.processing_fps,
+                                last_inference_ms: g.last_inference_ms,
+                                active_detections: g.active_detections,
+                                dropped_frames: queue_conn.dropped_frames(),
+                                ai_worker: g.ai_health.clone(),
+                                models_verified: true,
+                                verified_model_files: g.verified_model_files,
+                                system_metrics: g.system_metrics.clone(),
+                                compositor: g.compositor.clone(),
+                                monitors,
+                            })
+                        }
+                        Ok(ControlRequest::StartProtection) => {
+                            let mut g = shared_conn.lock().unwrap();
+                            g.protection_active = true;
+                            g.settings.status = true;
+                            let _ = g.store.save(&g.settings);
+                            ControlResponse::Ok
+                        }
+                        Ok(ControlRequest::StopProtection) => {
+                            let mut g = shared_conn.lock().unwrap();
+                            g.protection_active = false;
+                            g.settings.status = false;
+                            let _ = g.store.save(&g.settings);
+                            ControlResponse::Ok
+                        }
+                        Ok(ControlRequest::SetPeek { active }) => {
+                            let mut g = shared_conn.lock().unwrap();
+                            g.peek_active = active;
+                            ControlResponse::Ok
+                        }
+                        Ok(ControlRequest::GetSettings) => {
+                            let g = shared_conn.lock().unwrap();
+                            ControlResponse::Settings(g.settings.clone())
+                        }
+                        Ok(ControlRequest::UpdateSettings { settings: new_s }) => {
+                            let mut g = shared_conn.lock().unwrap();
+                            match g.store.save(&new_s) {
+                                Ok(()) => {
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(dir) = platform::autostart::default_autostart_dir() {
+                                        let _ = platform::autostart::set_autostart_in_dir(
+                                            &dir,
+                                            new_s.start_with_system,
+                                            "haramblur-system",
+                                        );
+                                    }
+                                    g.protection_active = new_s.status;
+                                    g.settings = new_s.clone();
+                                    ControlResponse::Settings(new_s)
+                                }
+                                Err(e) => ControlResponse::Error(e.to_string()),
+                            }
+                        }
+                        Ok(ControlRequest::ListMonitors) => {
+                            let kind = shared_conn.lock().unwrap().compositor.kind;
+                            ControlResponse::Monitors(query_monitors_safe(kind))
+                        }
+                        Ok(ControlRequest::ListWindows) => {
+                            let kind = shared_conn.lock().unwrap().compositor.kind;
+                            ControlResponse::Windows(query_windows_safe(kind))
+                        }
+                        Ok(ControlRequest::Shutdown) => {
+                            shutdown_conn.store(true, Ordering::SeqCst);
+                            ControlResponse::Ok
+                        }
+                        Err(e) => ControlResponse::Error(format!("Invalid request: {e}")),
+                    };
+                    if let Ok(mut json) = serde_json::to_string(&resp) {
+                        json.push('\n');
+                        if write_half.write_all(json.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    if shutdown_conn.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // 7. Hyprland Socket2 Event Watcher
+    #[cfg(target_os = "linux")]
+    let mut comp_events = if compositor_kind == CompositorKind::Hyprland {
+        platform::hyprland::spawn_socket2_watcher()
+    } else {
+        None
+    };
+
+    // 8. Initialize Native Overlay & Capture Adapter (lazy start when protection_active)
+    let mut overlay: Option<Box<dyn BlurOverlay>> = init_overlay(compositor_kind);
+    #[cfg(target_os = "linux")]
+    let mut capture_backend: Option<Box<dyn ScreenCapture>> = None;
+
+    let mut tracker = IouEmaTracker::new(TrackerConfig::default());
+    let processor = SimdImageProcessor::new();
+    let mut metrics_sampler = MetricsSampler::new();
+    let mut last_metrics_at = Instant::now();
+    let mut last_tick_at = Instant::now();
+
+    // 9. Main Daemon Loop
+    while !shutdown_flag.load(Ordering::Relaxed) {
+        // Drain hotkeys
+        while let Ok(ev) = hotkey_rx.try_recv() {
+            let mut g = shared.lock().unwrap();
+            match ev {
+                HotkeyEvent::PeekPressed => g.peek_active = true,
+                HotkeyEvent::PeekReleased => g.peek_active = false,
+                HotkeyEvent::TogglePause => {
+                    g.protection_active = !g.protection_active;
+                    g.settings.status = g.protection_active;
+                    let _ = g.store.save(&g.settings);
+                }
+            }
+        }
+
+        // Drain compositor events (re-apply Hyprland no_screen_share on reload; clear stale on window change)
+        #[cfg(target_os = "linux")]
+        if let Some(rx) = comp_events.as_mut() {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    CompositorEvent::ConfigReloaded => {
+                        let reg = platform::hyprland::register_overlay_layer_rules(
+                            platform::hyprland::OVERLAY_NAMESPACE,
+                        )
+                        .is_ok();
+                        shared.lock().unwrap().compositor.layer_rule_registered = reg;
+                    }
+                    CompositorEvent::WindowLayoutChanged => {
+                        tracker.reset();
+                        if let Some(ov) = overlay.as_mut() {
+                            let _ = ov.clear_all();
+                        }
+                    }
+                    CompositorEvent::MonitorChanged => {}
+                }
+            }
+        }
+
+        // Refresh system metrics at 1 Hz
+        if last_metrics_at.elapsed() >= Duration::from_secs(1) {
+            let sample = metrics_sampler.sample();
+            shared.lock().unwrap().system_metrics = sample;
+            last_metrics_at = Instant::now();
+        }
+
+        let (protection_active, peek_active, settings_snapshot) = {
+            let g = shared.lock().unwrap();
+            (g.protection_active, g.peek_active, g.settings.clone())
+        };
+
+        if let Some(ov) = overlay.as_mut() {
+            let _ = ov.set_peek(peek_active);
+        }
+
+        // Start or Stop capture cleanly based on protection_active (never capture when disabled!)
+        #[cfg(target_os = "linux")]
+        if protection_active && std::env::var("HARAMBLUR_NO_CAPTURE").ok().as_deref() != Some("1") {
+            if capture_backend.is_none() {
+                let mut cap: Box<dyn ScreenCapture> = match compositor_kind {
+                    CompositorKind::X11 => Box::new(capture::x11_capture::X11Capture::new(
+                        frame_queue.clone(),
+                        settings_snapshot.frame_interval_ms as u64,
+                    )),
+                    _ => {
+                        let token = shared.lock().unwrap().store.get_restore_token().ok().flatten();
+                        Box::new(capture::pipewire_portal::PipeWirePortalCapture::new(
+                            frame_queue.clone(),
+                            token,
+                        ))
+                    }
+                };
+                match cap.start() {
+                    Ok(()) => {
+                        shared.lock().unwrap().capturing = cap.state() == CaptureState::Running;
+                        capture_backend = Some(cap);
+                    }
+                    Err(e) => {
+                        warn!("Screen capture start failed (will retry if re-enabled): {e}");
+                        shared.lock().unwrap().capturing = false;
+                        shared.lock().unwrap().protection_active = false;
+                    }
+                }
+            }
+        } else if let Some(mut cap) = capture_backend.take() {
+            let _ = cap.stop();
+            shared.lock().unwrap().capturing = false;
+            tracker.reset();
+            if let Some(ov) = overlay.as_mut() {
+                let _ = ov.clear_all();
+            }
+        }
+
+        // Process latest captured frame
+        if protection_active {
+            if let Some(frame) = frame_queue.pop_latest() {
+                tracker.update_config(TrackerConfig {
+                    iou_threshold: settings_snapshot.tracker_iou_threshold,
+                    ema_alpha: settings_snapshot.tracker_ema_alpha,
+                    appear_threshold: 1,
+                    clear_threshold: 3,
+                });
+
+                let (infer_w, infer_h) = target_infer_dims(
+                    settings_snapshot.processing_resolution,
+                    frame.width,
+                    frame.height,
+                );
+
+                if let Ok(infer_rgb) =
+                    processor.resize_rgb(&frame.rgb_bytes, frame.width, frame.height, infer_w, infer_h)
+                {
+                    let monitors = query_monitors_safe(compositor_kind);
+                    let mon = monitors.first().cloned().unwrap_or(MonitorInfo {
+                        id: "0".into(),
+                        name: frame.monitor_id.clone(),
+                        x: 0,
+                        y: 0,
+                        width: frame.width,
+                        height: frame.height,
+                        scale: 1.0,
+                        focused: true,
+                    });
+                    let mapper = LogicalCoordMapper {
+                        monitor_logical_x: mon.x,
+                        monitor_logical_y: mon.y,
+                        monitor_logical_w: mon.width,
+                        monitor_logical_h: mon.height,
+                        capture_w: frame.width,
+                        capture_h: frame.height,
+                        infer_w,
+                        infer_h,
+                    };
+
+                    let windows = query_windows_safe(compositor_kind);
+                    let win_rects: Vec<blur_engine::WindowRect> = windows
+                        .iter()
+                        .map(|w| blur_engine::WindowRect {
+                            app_id: w.app_id.clone(),
+                            x: w.x,
+                            y: w.y,
+                            width: w.width,
+                            height: w.height,
+                        })
+                        .collect();
+
+                    let cand_crops = generate_candidate_crops(
+                        infer_w,
+                        infer_h,
+                        &mapper,
+                        &win_rects,
+                        &settings_snapshot.excluded_apps,
+                        8,
+                    );
+                    let ipc_crops: Vec<CropRegion> = cand_crops
+                        .iter()
+                        .map(|c| CropRegion {
+                            id: c.id.clone(),
+                            x: c.x,
+                            y: c.y,
+                            width: c.width,
+                            height: c.height,
+                        })
+                        .collect();
+
+                    let det_cfg = to_detection_config(&settings_snapshot);
+                    if let Some(client) = ai_client.as_mut() {
+                        if let Ok(res) =
+                            client.detect_frame(&infer_rgb, infer_w, infer_h, &ipc_crops, &det_cfg)
+                        {
+                            let mut raw_dets = Vec::new();
+                            for f in &res.faces {
+                                raw_dets.push(DetectionRegion {
+                                    bbox: BoundingBox::new(
+                                        f.padded_box.x as f32,
+                                        f.padded_box.y as f32,
+                                        f.padded_box.width as f32,
+                                        f.padded_box.height as f32,
+                                    ),
+                                    kind: RegionKind::Face,
+                                    confidence: f.box_score,
+                                });
+                            }
+
+                            // Coarse-to-fine 2x2 refinement for positive NSFW tiles
+                            let mut refine_crops = Vec::new();
+                            let mut refined_parent_ids = std::collections::HashSet::new();
+                            for c_res in &res.nsfw_crops {
+                                if c_res.is_nsfw {
+                                    if let Some(orig) =
+                                        cand_crops.iter().find(|c| c.id == c_res.crop_id)
+                                    {
+                                        let sub = subdivide_crop_2x2(orig, infer_w, infer_h);
+                                        if !sub.is_empty() {
+                                            refined_parent_ids.insert(orig.id.clone());
+                                            for s in sub {
+                                                refine_crops.push(CropRegion {
+                                                    id: s.id,
+                                                    x: s.x,
+                                                    y: s.y,
+                                                    width: s.width,
+                                                    height: s.height,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !refine_crops.is_empty() {
+                                let mut nsfw_only = det_cfg.clone();
+                                nsfw_only.blur_female = false;
+                                nsfw_only.blur_male = false;
+                                if let Ok(ref_res) = client.detect_frame(
+                                    &infer_rgb,
+                                    infer_w,
+                                    infer_h,
+                                    &refine_crops,
+                                    &nsfw_only,
+                                ) {
+                                    for c_res in ref_res.nsfw_crops {
+                                        if c_res.is_nsfw {
+                                            raw_dets.push(DetectionRegion {
+                                                bbox: BoundingBox::new(
+                                                    c_res.region.x as f32,
+                                                    c_res.region.y as f32,
+                                                    c_res.region.width as f32,
+                                                    c_res.region.height as f32,
+                                                ),
+                                                kind: RegionKind::Nsfw,
+                                                confidence: c_res
+                                                    .top_classes
+                                                    .first()
+                                                    .map(|t| t.probability)
+                                                    .unwrap_or(0.5),
+                                            });
+                                        }
+                                    }
+                                }
+                            } else {
+                                for c_res in &res.nsfw_crops {
+                                    if c_res.is_nsfw && !refined_parent_ids.contains(&c_res.crop_id) {
+                                        raw_dets.push(DetectionRegion {
+                                            bbox: BoundingBox::new(
+                                                c_res.region.x as f32,
+                                                c_res.region.y as f32,
+                                                c_res.region.width as f32,
+                                                c_res.region.height as f32,
+                                            ),
+                                            kind: RegionKind::Nsfw,
+                                            confidence: c_res
+                                                .top_classes
+                                                .first()
+                                                .map(|t| t.probability)
+                                                .unwrap_or(0.5),
+                                        });
+                                    }
+                                }
+                            }
+
+                            let capped = enforce_non_fullscreen_cap(raw_dets, infer_w, infer_h);
+                            let logical_dets: Vec<DetectionRegion> = capped
+                                .into_iter()
+                                .map(|mut d| {
+                                    let cap_box = mapper.infer_to_capture(d.bbox);
+                                    d.bbox = mapper.capture_to_monitor_logical(cap_box);
+                                    d
+                                })
+                                .collect();
+                            let unexcluded = filter_excluded_windows(
+                                logical_dets,
+                                &mapper,
+                                &win_rects,
+                                &settings_snapshot.excluded_apps,
+                            );
+
+                            let tracked = tracker.update(unexcluded);
+                            let blur_params = BlurParams {
+                                mode: match settings_snapshot.blur_style {
+                                    BlurStyle::Gaussian => BlurMode::Gaussian,
+                                    BlurStyle::Pixelation => BlurMode::Pixelation,
+                                },
+                                blur_amount: settings_snapshot.blur_amount,
+                                grayscale: settings_snapshot.gray,
+                            };
+
+                            let mut patches = Vec::with_capacity(tracked.len());
+                            for tr in &tracked {
+                                // Map logical monitor coords back to capture frame coords for pixel sampling
+                                let sx = frame.width as f32 / (mon.width.max(1) as f32);
+                                let sy = frame.height as f32 / (mon.height.max(1) as f32);
+                                let cap_rect = tr.bbox.scale(sx, sy);
+                                if let Ok((pw, ph, argb)) = processor.apply_region_blur_argb(
+                                    &frame.rgb_bytes,
+                                    frame.width,
+                                    frame.height,
+                                    cap_rect,
+                                    blur_params,
+                                ) {
+                                    patches.push(OverlayPatch {
+                                        rect: OverlayRect {
+                                            x: tr.bbox.x.floor() as i32,
+                                            y: tr.bbox.y.floor() as i32,
+                                            width: pw,
+                                            height: ph,
+                                        },
+                                        argb_bytes: argb,
+                                    });
+                                }
+                            }
+
+                            if let Some(ov) = overlay.as_mut() {
+                                let _ = ov.update_patches(Some(&mon.name), patches);
+                            }
+
+                            let dt = last_tick_at.elapsed().as_secs_f32().max(0.001);
+                            last_tick_at = Instant::now();
+                            let mut g = shared.lock().unwrap();
+                            g.processing_fps = 1.0 / dt;
+                            g.last_inference_ms = res.total_inference_ms;
+                            g.active_detections = tracked.len();
+                        }
+                    }
+                }
+            }
+        }
+
+        let sleep_ms = shared.lock().unwrap().settings.frame_interval_ms.clamp(33, 1000);
+        tokio::time::sleep(Duration::from_millis(sleep_ms as u64)).await;
+    }
+
+    // Clean shutdown
+    info!("HaramBlur System daemon shutting down...");
+    #[cfg(target_os = "linux")]
+    if let Some(mut cap) = capture_backend {
+        let _ = cap.stop();
+    }
+    if let Some(mut ov) = overlay {
+        let _ = ov.clear_all();
+    }
+    if let Some(mut client) = ai_client {
+        let _ = client.shutdown();
+    }
+    if let Some(mut child) = ai_child {
+        let _ = child.wait();
+    }
+    let _ = fs::remove_file(&control_sock);
+}
+
+fn query_monitors_safe(kind: CompositorKind) -> Vec<MonitorInfo> {
+    #[cfg(target_os = "linux")]
+    if kind == CompositorKind::Hyprland {
+        if let Ok(m) = platform::hyprland::list_monitors() {
+            return m;
+        }
+    }
+    let _ = kind;
+    Vec::new()
+}
+
+fn query_windows_safe(kind: CompositorKind) -> Vec<WindowGeometry> {
+    #[cfg(target_os = "linux")]
+    if kind == CompositorKind::Hyprland {
+        if let Ok(w) = platform::hyprland::list_visible_windows() {
+            return w;
+        }
+    }
+    let _ = kind;
+    Vec::new()
+}
+
+fn init_overlay(kind: CompositorKind) -> Option<Box<dyn BlurOverlay>> {
+    if std::env::var("HARAMBLUR_NO_OVERLAY").ok().as_deref() == Some("1") {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    match kind {
+        CompositorKind::Hyprland | CompositorKind::WaylandOther => {
+            match overlay::wayland_layer::WaylandLayerOverlay::spawn() {
+                Ok(ov) => return Some(Box::new(ov)),
+                Err(e) => error!("Failed to initialize Wayland layer-shell overlay: {e}"),
+            }
+        }
+        CompositorKind::X11 => {
+            if let Ok(ov) = overlay::x11_overlay::X11Overlay::new() {
+                return Some(Box::new(ov));
+            }
+        }
+        _ => {}
+    }
+    let _ = kind;
+    None
+}

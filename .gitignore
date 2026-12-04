@@ -1,0 +1,9 @@
+target/
+node_modules/
+dist/
+upstream/
+*.db
+*.db-wal
+*.db-shm
+*.sock
+.env

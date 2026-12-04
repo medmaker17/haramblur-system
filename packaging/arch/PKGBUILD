@@ -1,0 +1,25 @@
+# Maintainer: HaramBlur System Contributors
+pkgname=haramblur-system
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Standalone system-wide offline visual content filtering application (AGPL-3.0)"
+arch=('x86_64')
+url="https://github.com/alganzory/HaramBlur"
+license=('AGPL-3.0-only')
+depends=('electron' 'pipewire' 'gstreamer' 'gst-plugin-pipewire' 'xdg-desktop-portal' 'wayland')
+makedepends=('cargo' 'nodejs' 'npm')
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release -p native-service
+  npm --workspace=desktop-ui run build
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/haramblur-daemon "$pkgdir/usr/lib/haramblur-system/target/release/haramblur-daemon"
+  install -Dm755 bin/haramblur-system "$pkgdir/usr/bin/haramblur-system"
+  install -Dm644 packaging/haramblur-system.desktop "$pkgdir/usr/share/applications/haramblur-system.desktop"
+  install -Dm644 model-manager/assets/hb-icon-128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/haramblur-system.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

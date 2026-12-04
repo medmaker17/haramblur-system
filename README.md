@@ -1,0 +1,28 @@
+# HaramBlur System
+
+Standalone, offline-capable, system-wide visual content filtering desktop application built in **Rust**, **Electron**, **React**, and **TypeScript**, derived from [alganzory/HaramBlur](https://github.com/alganzory/HaramBlur) under **AGPL-3.0**.
+
+## Key Features
+- **System-Wide & Browser-Independent**: Captures desktop frames via PipeWire + XDG Desktop Portal (Wayland/Hyprland) with X11 fallback.
+- **Unmodified Offline AI Engine**: Runs `@vladmandic/human` (`blazeface` + `faceres`) and `nsfwjs` (`MobilenetV2`) + TensorFlow.js locally inside a network-locked headless Chromium worker with **WebGL2 GPU acceleration** and **WASM CPU fallback**. All model weights are SHA-256 verified offline.
+- **Hybrid Adaptive Localization & IoU+EMA Tracking**: Exact BlazeFace bounding boxes (`age > 20`, configurable padding defaulting to `15%`) and window-aware / overlapping-tile NSFWJS localization with bounded 2×2 refinement and IoU+EMA smoothing.
+- **Transparent Click-Through Overlay**: Native Rust Wayland `zwlr_layer_shell_v1` overlay (`Layer::Overlay`, empty `wl_region` input passthrough) with automatic Hyprland `no_screen_share` registration to prevent recursive self-capture.
+- **Desktop UI**: Electron + React + TypeScript interface with Dashboard, Detection, Display, Application, and Performance pages, System Tray, global **Hold-to-Peek** & **Pause/Resume** hotkeys, and `en`/`ar`/`tr`/`ur` (with RTL/LTR).
+
+## Quick Start (Arch Linux + Hyprland)
+```bash
+cargo test --workspace
+cargo build --release -p native-service
+npm install
+npm --workspace=desktop-ui run build
+./bin/haramblur-system
+```
+
+## Documentation
+- [Architecture](documentation/ARCHITECTURE.md)
+- [Compositor & Platform Limitations](documentation/COMPOSITOR_LIMITATIONS.md)
+- [User & Developer Guide](documentation/USER_GUIDE.md)
+- [Third-Party Licenses](documentation/THIRD_PARTY_LICENSES.md)
+
+## License
+GNU Affero General Public License v3.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).

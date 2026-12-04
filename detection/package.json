@@ -1,0 +1,23 @@
+{
+  "name": "@haramblur/detection",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "verify:gpu": "tsx scripts/verify-gpu-worker.ts"
+  },
+  "dependencies": {
+    "@tensorflow/tfjs-backend-wasm": "4.17.0",
+    "pngjs": "^7.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/pngjs": "^6.0.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
