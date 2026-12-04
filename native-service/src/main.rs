@@ -22,6 +22,7 @@ use std::io::{BufRead, BufReader as StdBufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -107,20 +108,63 @@ fn spawn_ai_worker(
         .spawn()
         .map_err(|e| format!("Failed to spawn Electron AI worker: {e}"))?;
 
-    let stdout = child.stdout.take().ok_or("Missing worker stdout")?;
-    let reader = StdBufReader::new(stdout);
-    let mut ready = false;
-    for line in reader.lines().map_while(Result::ok) {
-        if line.contains("HARAMBLUR_WORKER_READY") {
-            ready = true;
-            break;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Missing worker stdout".into());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Missing worker stderr".into());
+    };
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    std::thread::spawn(move || {
+        let mut sent_ready = false;
+        for line in StdBufReader::new(stdout).lines() {
+            match line {
+                Ok(line) if !sent_ready && line.contains("HARAMBLUR_WORKER_READY") => {
+                    sent_ready = true;
+                    let _ = ready_tx.send(Ok(()));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if !sent_ready {
+                        let _ = ready_tx.send(Err(format!("Failed to read worker stdout: {e}")));
+                    }
+                    return;
+                }
+            }
+        }
+        if !sent_ready {
+            let _ = ready_tx.send(Err("Electron AI worker exited before HARAMBLUR_WORKER_READY".into()));
+        }
+    });
+    std::thread::spawn(move || {
+        for line in StdBufReader::new(stderr).lines().map_while(Result::ok) {
+            warn!("AI worker: {line}");
+        }
+    });
+
+    match ready_rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(Ok(())) => Ok(child),
+        Ok(Err(e)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("Electron AI worker did not become ready within 120 seconds".into())
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("Electron AI worker readiness monitor stopped unexpectedly".into())
         }
     }
-    if !ready {
-        let _ = child.kill();
-        return Err("Electron AI worker exited before HARAMBLUR_WORKER_READY".into());
-    }
-    Ok(child)
 }
 
 fn target_infer_dims(res: ProcessingResolution, src_w: u32, src_h: u32) -> (u32, u32) {
@@ -160,6 +204,7 @@ struct SharedState {
     settings: AppSettings,
     store: SettingsStore,
     protection_active: bool,
+    protection_available: bool,
     capturing: bool,
     peek_active: bool,
     processing_fps: f32,
@@ -173,13 +218,48 @@ struct SharedState {
     ai_health: Option<native_service::ipc_client::WorkerHealthInfo>,
 }
 
+struct WorkerChild {
+    child: Child,
+}
+
+impl Drop for WorkerChild {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
 
     let app_root = resolve_repo_or_app_root();
     let runtime_dir = resolve_runtime_dir();
-    let _ = fs::create_dir_all(&runtime_dir);
+    if let Err(e) = fs::create_dir_all(&runtime_dir) {
+        error!("Failed to create runtime directory {}: {e}", runtime_dir.display());
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::symlink_metadata(&runtime_dir) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                error!("Refusing symbolic-link runtime directory: {}", runtime_dir.display());
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                error!("Failed to inspect runtime directory {}: {e}", runtime_dir.display());
+                return;
+            }
+        }
+        if let Err(e) = fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)) {
+            error!("Failed to secure runtime directory {}: {e}", runtime_dir.display());
+            return;
+        }
+    }
     let db_path = resolve_settings_db_path();
 
     info!("HaramBlur System daemon starting (root={})", app_root.display());
@@ -197,7 +277,7 @@ async fn main() {
 
     // 2. Settings Store
     let store = SettingsStore::open(&db_path).expect("Failed to open SQLite settings store");
-    let settings = store.load().expect("Failed to load settings");
+    let mut settings = store.load().expect("Failed to load settings");
 
     // 3. Compositor Setup (Hyprland primary)
     let compositor_kind = detect_compositor();
@@ -222,7 +302,7 @@ async fn main() {
             version: "x11".into(),
             self_capture_exclusion_supported: false,
             layer_rule_registered: false,
-            warning: Some("X11 fallback active: root GetImage capture may observe override-redirect overlay.".into()),
+            warning: Some("X11 capture is available, but no X11 blur overlay is implemented; protection is unavailable.".into()),
         },
         _ => CompositorStatus {
             kind: compositor_kind,
@@ -243,41 +323,70 @@ async fn main() {
 
     // 4. Spawn Headless Chromium AI Worker (unless HARAMBLUR_NO_AI_WORKER=1 for unit/control tests)
     let ai_socket = runtime_dir.join("ai-worker.sock");
-    let mut ai_child: Option<Child> = None;
+    let mut ai_child: Option<WorkerChild> = None;
     let mut ai_client: Option<DetectionIpcClient> = None;
     let mut initial_ai_health = None;
+    let mut initial_ai_error = None;
 
     if std::env::var("HARAMBLUR_NO_AI_WORKER").ok().as_deref() != Some("1") {
         match spawn_ai_worker(&app_root, &ai_socket, settings.inference_backend) {
             Ok(child) => {
-                ai_child = Some(child);
+                ai_child = Some(WorkerChild { child });
                 match DetectionIpcClient::connect(&ai_socket) {
                     Ok(mut client) => {
-                        if let Ok(h) = client.health() {
-                            info!(
-                                "AI Worker ready: backend={} renderer={:?}",
-                                h.backend, h.webgl_renderer
-                            );
-                            initial_ai_health = Some(h);
+                        match client.health() {
+                            Ok(h) => {
+                                info!(
+                                    "AI Worker ready: backend={} renderer={:?}",
+                                    h.backend, h.webgl_renderer
+                                );
+                                initial_ai_health = Some(h);
+                                ai_client = Some(client);
+                            }
+                            Err(e) => {
+                                error!("AI worker health check failed: {e}");
+                                initial_ai_error = Some(format!("AI worker health check failed: {e}"));
+                                if let Some(child) = ai_child.take() {
+                                    drop(child);
+                                }
+                            }
                         }
-                        ai_client = Some(client);
                     }
-                    Err(e) => error!("Failed to connect to AI worker socket: {e}"),
+                    Err(e) => {
+                        error!("Failed to connect to AI worker socket: {e}");
+                        initial_ai_error = Some(format!("Failed to connect to AI worker: {e}"));
+                        if let Some(child) = ai_child.take() {
+                            drop(child);
+                        }
+                    }
                 }
             }
-            Err(e) => error!("AI worker failed to start: {e}"),
+            Err(e) => {
+                error!("AI worker failed to start: {e}");
+                initial_ai_error = Some(format!("AI worker failed to start: {e}"));
+            }
         }
     }
 
+    let mut overlay: Option<Box<dyn BlurOverlay>> = init_overlay(compositor_kind);
+    let protection_available = ai_client.is_some() && overlay.is_some();
+    if overlay.is_none() {
+        initial_ai_error.get_or_insert_with(|| {
+            format!("No working blur overlay is available for {:?}", compositor_kind)
+        });
+    }
+    settings.status &= protection_available;
+
     let shared = Arc::new(Mutex::new(SharedState {
         protection_active: settings.status,
+        protection_available,
         capturing: false,
         peek_active: false,
         processing_fps: 0.0,
         last_inference_ms: 0.0,
         active_detections: 0,
         captured_frames: 0,
-        last_error: None,
+        last_error: initial_ai_error,
         compositor: compositor_status,
         verified_model_files: model_report.verified_files,
         system_metrics: MetricsSampler::new().sample(),
@@ -287,6 +396,26 @@ async fn main() {
     }));
 
     let shutdown_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let signal_shutdown = Arc::clone(&shutdown_flag);
+        tokio::spawn(async move {
+            let mut terminate = match tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::terminate(),
+            ) {
+                Ok(signal) => signal,
+                Err(e) => {
+                    error!("Failed to register SIGTERM handler: {e}");
+                    return;
+                }
+            };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            signal_shutdown.store(true, Ordering::SeqCst);
+        });
+    }
     let frame_queue = BoundedFrameQueue::new(2);
 
     // 5. Global Hotkeys (Hold-to-Peek + Pause/Resume)
@@ -351,11 +480,17 @@ async fn main() {
                         }
                         Ok(ControlRequest::StartProtection) => {
                             let mut g = shared_conn.lock().unwrap();
-                            g.protection_active = true;
-                            g.last_error = None;
-                            g.settings.status = true;
-                            let _ = g.store.save(&g.settings);
-                            ControlResponse::Ok
+                            if !g.protection_available {
+                                ControlResponse::Error(g.last_error.clone().unwrap_or_else(|| {
+                                    "Protection cannot start because AI or the blur overlay is unavailable.".into()
+                                }))
+                            } else {
+                                g.protection_active = true;
+                                g.last_error = None;
+                                g.settings.status = true;
+                                let _ = g.store.save(&g.settings);
+                                ControlResponse::Ok
+                            }
                         }
                         Ok(ControlRequest::StopProtection) => {
                             let mut g = shared_conn.lock().unwrap();
@@ -375,6 +510,11 @@ async fn main() {
                         }
                         Ok(ControlRequest::UpdateSettings { settings: new_s }) => {
                             let mut g = shared_conn.lock().unwrap();
+                            if new_s.status && !g.protection_available {
+                                ControlResponse::Error(g.last_error.clone().unwrap_or_else(|| {
+                                    "Protection cannot start because AI or the blur overlay is unavailable.".into()
+                                }))
+                            } else {
                             match g.store.save(&new_s) {
                                 Ok(()) => {
                                     #[cfg(target_os = "linux")]
@@ -390,6 +530,7 @@ async fn main() {
                                     ControlResponse::Settings(new_s)
                                 }
                                 Err(e) => ControlResponse::Error(e.to_string()),
+                            }
                             }
                         }
                         Ok(ControlRequest::ListMonitors) => {
@@ -429,7 +570,6 @@ async fn main() {
     };
 
     // 8. Initialize Native Overlay & Capture Adapter (lazy start when protection_active)
-    let mut overlay: Option<Box<dyn BlurOverlay>> = init_overlay(compositor_kind);
     #[cfg(target_os = "linux")]
     let mut capture_backend: Option<Box<dyn ScreenCapture>> = None;
 
@@ -448,9 +588,15 @@ async fn main() {
                 HotkeyEvent::PeekPressed => g.peek_active = true,
                 HotkeyEvent::PeekReleased => g.peek_active = false,
                 HotkeyEvent::TogglePause => {
-                    g.protection_active = !g.protection_active;
-                    g.settings.status = g.protection_active;
-                    let _ = g.store.save(&g.settings);
+                    if g.protection_available {
+                        g.protection_active = !g.protection_active;
+                        g.settings.status = g.protection_active;
+                        let _ = g.store.save(&g.settings);
+                    } else {
+                        g.last_error = Some(
+                            "Protection cannot start because AI or the blur overlay is unavailable.".into(),
+                        );
+                    }
                 }
             }
         }
@@ -617,6 +763,16 @@ async fn main() {
                         match client.detect_frame(&infer_rgb, infer_w, infer_h, &ipc_crops, &det_cfg) {
                             Err(e) => {
                                 error!("AI detect_frame IPC error: {e}");
+                                let mut g = shared.lock().unwrap();
+                                g.protection_active = false;
+                                g.protection_available = false;
+                                g.settings.status = false;
+                                g.ai_health = None;
+                                g.last_error = Some(format!("AI worker stopped responding: {e}"));
+                                let _ = g.store.save(&g.settings);
+                                if let Some(ov) = overlay.as_mut() {
+                                    let _ = ov.clear_all();
+                                }
                             }
                             Ok(res) => {
                             let mut raw_dets = Vec::new();
@@ -761,7 +917,16 @@ async fn main() {
                             }
 
                             if let Some(ov) = overlay.as_mut() {
-                                let _ = ov.update_patches(Some(&mon.name), patches);
+                                if let Err(e) = ov.update_patches(Some(&mon.name), patches) {
+                                    error!("Blur overlay update failed: {e}");
+                                    let mut g = shared.lock().unwrap();
+                                    g.protection_active = false;
+                                    g.protection_available = false;
+                                    g.settings.status = false;
+                                    g.last_error = Some(format!("Blur overlay stopped responding: {e}"));
+                                    let _ = g.store.save(&g.settings);
+                                    let _ = ov.clear_all();
+                                }
                             }
 
                             let dt = last_tick_at.elapsed().as_secs_f32().max(0.001);
@@ -807,8 +972,18 @@ async fn main() {
     if let Some(mut client) = ai_client {
         let _ = client.shutdown();
     }
-    if let Some(mut child) = ai_child {
-        let _ = child.wait();
+    if let Some(mut child) = ai_child.take() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match child.child.try_wait() {
+                Ok(Some(_)) => break,
+                Err(e) => {
+                    warn!("Failed waiting for AI worker shutdown: {e}");
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
     }
     let _ = fs::remove_file(&control_sock);
 }
@@ -847,11 +1022,7 @@ fn init_overlay(kind: CompositorKind) -> Option<Box<dyn BlurOverlay>> {
                 Err(e) => error!("Failed to initialize Wayland layer-shell overlay: {e}"),
             }
         }
-        CompositorKind::X11 => {
-            if let Ok(ov) = overlay::x11_overlay::X11Overlay::new() {
-                return Some(Box::new(ov));
-            }
-        }
+        CompositorKind::X11 => warn!("X11 capture is available, but its blur overlay is not implemented"),
         _ => {}
     }
     let _ = kind;
